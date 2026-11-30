@@ -32,6 +32,10 @@ class ResidualPhaseEnv(gym.Env):
   self.env=transport();self.env.progress_path=self.output/'progress.json'
   self.rng=np.random.default_rng(seed);self.episode=0;self.steps=0;self.last_history=np.zeros((HISTORY,OBS_SIZE),np.float32)
   self.cases=cases;self.active=False
+ def _make_controller(self):
+  return RecoveringPhaseJunctionController(self.env.cfg,self.bc)
+ def _guard_command(self,command):
+  return safe_command(command,self.features,self.c.cfg,allow_reverse=True)
  def _prepare(self):
   e=self.env;v=e.odom.twist.twist;self.c.observe_motion(v.linear.x,v.angular.z,e.odom_stamp)
   self.features=e._features();calls=self.c.full_calls
@@ -46,7 +50,7 @@ class ResidualPhaseEnv(gym.Env):
   else:
    i=self.episode%4;case=Case(TASKS[i],21000000+self.episode,'train','residual_initial_offset',(-6.18,0.,6.18)[self.episode%3],float(self.rng.uniform(-.06,.06)),float(self.rng.uniform(-.1,.1)),.3)
   self.episode+=1;self.case=case;self.env.reset_case(case)
-  self.c=RecoveringPhaseJunctionController(self.env.cfg,self.bc);self.c.pass_side=case.task.split('_')[0];self.c.main_direction=1 if self.c.pass_side=='RIGHT' else -1
+  self.c=self._make_controller();self.c.pass_side=case.task.split('_')[0];self.c.main_direction=1 if self.c.pass_side=='RIGHT' else -1
   self.c.state='MAIN' if case.task.endswith('ENTER') else 'REVERSE_LEFT'
   self.target='LEFT_OUTBOUND' if case.task.endswith('ENTER') else 'MAIN'
   self.steps=0;self.hold=0;self.previous_delta=np.zeros(2);self.active=True
@@ -64,7 +68,7 @@ class ResidualPhaseEnv(gym.Env):
    if before in self.c.ENTRY_STATES:command[0]=np.clip(command[0],-.12 if self.c.exit_stable_frames>=self.c.cfg.confirm_frames else -.07,.12 if self.c.exit_stable_frames>=self.c.cfg.confirm_frames else .07)
    projected=not np.allclose(command,request,atol=1e-7)
    self.c.last_requested=command.copy()
-  executed,blocked=safe_command(command,self.features,self.c.cfg,allow_reverse=True)
+  executed,blocked=self._guard_command(command)
   self.env._publish(executed);self.env._drain(.02);self.env._advance(.2);self.c.commit(executed)
   self.steps+=1;obs=self._prepare();self.hold=self.hold+1 if self.c.relocalization is not None else 0
   success=self.c.state==self.target and goal_check(self.case,self.env.pose)

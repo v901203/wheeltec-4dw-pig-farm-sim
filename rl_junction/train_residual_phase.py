@@ -8,8 +8,49 @@ import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.logger import configure
+from stable_baselines3.common.callbacks import BaseCallback
 from residual_phase_env import ResidualPhaseEnv,RESIDUAL_LIMIT
 from phase_junction_bc import digest
+
+
+class SafetyMetrics(BaseCallback):
+    """Keep observed outcomes and supervisor activity visible in TensorBoard."""
+    def _on_step(self):
+        for info, done in zip(self.locals.get('infos', []), self.locals.get('dones', [])):
+            for key in ('blocked', 'projection', 'fsm_correction', 'base_owned'):
+                if key in info:
+                    self.logger.record_mean('safety/'+key+'_fraction', float(info[key]))
+            for key, value in info.get('reward_components', {}).items():
+                self.logger.record_mean('reward_components/'+key, float(value))
+            if done and 'success' in info:
+                self.logger.record_mean('episodes/success_rate', float(info['success']))
+                self.logger.record_mean('episodes/final_stationary_rate', float(info['final_stationary']))
+        return True
+
+
+class BoundaryCheckpoints(BaseCallback):
+    """Save after optimizer updates, before the next rollout can fail."""
+    def __init__(self, output, metadata, interval=128):
+        super().__init__()
+        self.output=Path(output)
+        self.metadata=metadata
+        self.interval=interval
+        self.last=None
+
+    def _on_step(self):return True
+
+    def _on_rollout_start(self):
+        steps=self.model.num_timesteps
+        start=self.metadata['starting_steps']
+        if steps<=start or (steps-start)%self.interval or steps==self.last:return
+        folder=self.output/'checkpoints'/f'step_{steps:06d}'
+        folder.mkdir(parents=True,exist_ok=False)
+        self.model.save(folder/'residual_ppo')
+        value=dict(self.metadata,steps=steps,additional_steps=steps-start,complete=True,
+                   chunk_complete=False,checkpoint_kind='optimizer_boundary',
+                   note='Consistent policy/value/optimizer checkpoint; physics and rollout restart on resume.')
+        (folder/'training.json').write_text(json.dumps(value,indent=2)+'\n')
+        self.last=steps
 
 
 def validate_parent(checkpoint,bc):
@@ -34,6 +75,10 @@ def main():
     parent=validate_parent(args.resume,args.bc) if args.resume else None
     seed=args.seed if args.seed is not None else parent.get('seed',0) if parent else 0
     args.output.mkdir(parents=True,exist_ok=False)
+    snapshot=args.output/'source_snapshot'
+    snapshot.mkdir()
+    for name in ('residual_phase_env.py','train_residual_phase.py'):
+        (snapshot/name).write_bytes((Path(__file__).parent/name).read_bytes())
     torch.set_num_threads(1)
     raw=ResidualPhaseEnv(args.bc,args.output/'rollout',seed)
     model=None
@@ -56,7 +101,14 @@ def main():
         model.set_logger(configure(str(args.output/'metrics'),['stdout','csv','json','tensorboard']))
         starting_steps=model.num_timesteps
         initial=[p.detach().clone() for p in model.policy.parameters()]
-        model.learn(total_timesteps=args.steps,reset_num_timesteps=not bool(args.resume))
+        periodic_metadata=dict(bc_path=str(args.bc.resolve()),bc_sha256=raw.bc_hash,
+            starting_steps=starting_steps,residual_limits=RESIDUAL_LIMIT.tolist(),seed=seed,
+            tensorboard_log=str((args.output/'metrics').resolve()),
+            sources={name:digest(Path(__file__).parent/name) for name in
+                     ('residual_phase_env.py','train_residual_phase.py')},
+            resume=None if not args.resume else dict(path=str(args.resume.resolve()),sha256=digest(args.resume)))
+        model.learn(total_timesteps=args.steps,reset_num_timesteps=not bool(args.resume),
+                    callback=[SafetyMetrics(),BoundaryCheckpoints(args.output,periodic_metadata)])
         model.logger.record('training/final_dump',1)
         model.logger.dump(step=model.num_timesteps)
         model.save(args.output/'residual_ppo')

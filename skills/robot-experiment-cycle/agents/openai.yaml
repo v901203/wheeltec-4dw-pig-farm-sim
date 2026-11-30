@@ -1,0 +1,6 @@
+interface:
+  display_name: "機器人實驗檢查與接續"
+  short_description: "檢查 Gazebo 測試與訓練紀錄，依證據決定修正、重測或接續訓練"
+  default_prompt: "使用 $robot-experiment-cycle 檢查最新實驗，保留數據並處理下一個有證據支持的步驟。"
+policy:
+  allow_implicit_invocation: true
